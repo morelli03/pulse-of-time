@@ -86,7 +86,7 @@ sealed class Actions
             // the sword comes over your shoulder into your hand: hiss in the palms, then R2 closes on the grip
             if (Entered("Drawn")) { hx.Play(Fx.SwordDraw); q.Pulse(now, 0, 5, 60, 70, 200); }
             if (Entered("Sheathed")) { hx.Play(Fx.Sheathe); q.Pulse(now, 0, 3, 80, 40, 120); }
-            if ((Has("Talk") || anims.Count > 0 && anims[0].name.StartsWith("EvtTalk")) && (buttons & 4) != 0 && (prevButtons & 4) == 0) hx.Play(Fx.TextTick);
+            if (!Selective && (Has("Talk") || anims.Count > 0 && anims[0].name.StartsWith("EvtTalk")) && (buttons & 4) != 0 && (prevButtons & 4) == 0) hx.Play(Fx.TextTick);
             if (EnteredAny("JumpAttack", "FallAttack")) q.Pulse(now, 8, 8, 35, 150, 200);   // the blow lands through the fingers
             if (Entered("ThrustAttack")) q.Pulse(now, 2, 7, 70, 60);
             if (Entered("Rolling")) { q.Pulse(now, 4, 0, 40, 60, 0); q.Pulse(now, 0, 4, 40, 60, 150); }  // over the front, round the back
@@ -351,6 +351,7 @@ sealed class Actions
     public long Kick, Jolt, RTick, FlashUntil;
     public (byte, byte, byte) FlashColor;
     public float HitScale = 1;
+    public bool Selective;           // --selective mode: suppress dialogue micro-ticks
     public bool DuckSound;           // talking: voices would buzz through the sound layer
     public bool InEvent;             // dialogue / cutscene
     public bool Busy;                // ocarina, dialogue, cutscene, sleep: no sword, bow or sonar feel

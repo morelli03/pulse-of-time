@@ -1,5 +1,5 @@
-PULSE OF TIME - Quick Tutorial
-==============================
+PULSE OF TIME - Quick Tutorial (Triforce 1.0 / Lichii / Fritchii)
+=================================================================
 
 ONE-TIME SETUP
 1. Connect the DualSense with a USB cable (haptics only work over USB).
@@ -8,13 +8,24 @@ ONE-TIME SETUP
    -> "Configure" -> "Quadraphonic" -> Next.
 3. Full-range speakers page: tick "Front left and right", then "Surround speakers"
    (the motors need the low frequencies) -> Next -> Finish.
+4. If using Triforce 1.0:
+   - Open Options -> Controls -> Vibration:
+     * Vibration            = Off
+     * DualSense HD Haptics = Off
+   - If Steam is running, disable Steam Input for PlayStation controllers.
 
 PLAY
-1. Start Lichii (or Fritchii) and load Ocarina of Time (Switch 2, version 1.1.1).
-2. Double-click PulseOfTime.exe.
+1. Start Triforce (or Lichii / Fritchii) and load Ocarina of Time (Switch 2, version 1.1.1).
+2. Choose a launcher:
+   - Start-Selective.bat (RECOMMENDED): physical-action haptics only — 1:1 footsteps,
+     sword slashes/combos, charged spin attack, combat, items, bow; NO music bleed,
+     NO sonar/radar/ambient/menu ticks, relaxed triggers at rest.
+   - Start-Full.bat (or PulseOfTime.exe): classic full experience including audio-to-touch
+     sound layer, ambient loops, sonar, and menu ticks.
+   - Doctor-Check.bat: read-only diagnostics to verify DualSense, 4ch audio, and game memory.
    Windows says "Windows protected your PC"? -> "More info" -> "Run anyway".
 3. After about 3 seconds the self-test appears: every line should say [ok].
-4. Done. Close the window to stop.
+4. Done. Close the window to stop (the controller resets to normal).
 
 STRENGTH WHILE PLAYING (touchpad)
 - Click                          : gentle / normal / strong
@@ -29,14 +40,16 @@ Run Calibrate.bat. Every effect is played one after another:
 - Cross         : next effect
 - Square        : back
 - Options       : done
-Everything is saved in tuning.json next to the exe. Changes also apply while you play.
+Full mode uses tuning.json; Selective mode uses tuning-selective.json next to the exe.
+Changes apply live while you play.
 Trigger too hard (e.g. the shield on L2)? Slide on the left or right third of the touchpad,
-or set "triggers.L2" / "triggers.R2" in tuning.json
-lower (1 = full, 0 = off).
+or set "triggers.L2" / "triggers.R2" lower (1 = full, 0 = off).
+Want stronger/softer normal footsteps? Adjust "fx.Step" in tuning-selective.json.
 
 DEMO
 Demo.bat plays every effect without the game. "Demo.bat 360" = only the 360-degree demo.
 
 PROBLEMS
+- Run Doctor-Check.bat for a full 11-point read-only check.
 - A self-test line shows [!!]: the fix is written right next to it.
 - Effects feel wrong? pulse-events.log (next to the exe) shows what the game reported.

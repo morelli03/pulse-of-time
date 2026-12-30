@@ -29,6 +29,7 @@ public enum Fx
     Telegraph, Alert, Appear, Stun, Blocked,
     // items used up
     NutFlash, StickSnap, ChuRoll,
+    Step,     // normal walk/run footfall
     Footstep, // an iron boot coming down
     SwingHeavy, BladeRing, Finisher, Sparkle, Arrive, Unlock, ProfileTick,
     // v2: time, minigames, world, story
@@ -73,7 +74,7 @@ sealed class HVoice
     readonly Mat _mat;
     public static volatile float BodyRate = 1, BodyWeight = 1;
     public static volatile Mat Material = Mat.Default;
-    static bool IsBody(Fx k) => k is Fx.Land or Fx.Jump or Fx.Roll or Fx.Flip or Fx.Footstep or Fx.Down or Fx.Slam or Fx.Stagger or Fx.Grip
+    static bool IsBody(Fx k) => k is Fx.Land or Fx.Jump or Fx.Roll or Fx.Flip or Fx.Step or Fx.Footstep or Fx.Down or Fx.Slam or Fx.Stagger or Fx.Grip
         or Fx.Swing or Fx.SwingHeavy or Fx.Hit or Fx.ChainJump or Fx.SlideLand or Fx.Dash or Fx.Dodge or Fx.WallKick or Fx.Crash or Fx.Slip or Fx.Puddle or Fx.QuickTurn;
 
     /// The ground's own texture on top of an impact (grass rustles, stone clicks, wood knocks, metal rings).
@@ -529,6 +530,12 @@ sealed class HVoice
             case Fx.ChuRoll: // a Bombchu scurries off ahead: its rattle fades away from you
                 l = r = (float)Math.Max(0, 1 - t / 2.5) * ((int)(t * 30) % 2 == 0 ? 1f : 0.4f) * Sin(t, 45) * 0.45f; done = t > 2.5; break;
 
+            case Fx.Step: // normal walk/run footfall: crisp 46 ms low-mid tap + surface texture (distinct at 5+ steps/s, no metallic clang)
+            {
+                float tail = t > 0.034 ? (float)Math.Clamp((0.046 - t) / 0.012, 0, 1) : 1f;
+                l = r = S * tail * (Env(t, 0.001, 0.018) * Sin(t, 92) * 0.68f + Hann(t, 0.022) * Sin(t, 145) * 0.24f + MatTex(t, 0.72f));
+                done = t > 0.046; break;
+            }
             case Fx.Footstep: // iron boot: a heavy stamp with a metal edge
                 l = r = Env(t, 0.002, 0.07) * Sin(t, 42) * 0.9f + Env(t, 0.0005, 0.02) * Sin(t, 230) * 0.35f + MatTex(t, 0.7f); done = t > 0.2; break;
 

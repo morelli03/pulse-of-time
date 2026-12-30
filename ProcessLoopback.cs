@@ -71,7 +71,15 @@ sealed class ProcessLoopback : IDisposable
         }
     }
 
-    public void Dispose() { _stop = true; _thread.Join(500); _client.Stop(); Marshal.ReleaseComObject(_capture); Marshal.ReleaseComObject(_client); }
+    public void Dispose()
+    {
+        _stop = true;
+        if ((_thread.ThreadState & ThreadState.Unstarted) == 0) _thread.Join(500);
+        try { _client.Stop(); } catch { }
+        _ready.Dispose();
+        Marshal.ReleaseComObject(_capture);
+        Marshal.ReleaseComObject(_client);
+    }
 
     static void Check(int hr) { if (hr < 0) Marshal.ThrowExceptionForHR(hr); }
 

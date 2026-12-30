@@ -23,10 +23,11 @@ namespace PulseOfTime;
 sealed partial class Haptics : IDisposable
 {
     const int Rate = ProcessLoopback.Rate;
-    public float Gain = 1.0f;          // master
-    public float SoundGain = 1.0f;     // layer 1
+    public volatile float Gain = 1.0f;          // master
+    public volatile float SoundGain = 1.0f;     // layer 1
     public float MusicSuppress = 1.0f; // onset gate strength, 0 = pass sustained sound too
 
+    readonly MMDevice _dev;
     readonly WasapiOut _out;
     readonly ProcessLoopback? _in;
     readonly float[] _ring = new float[Rate * 2]; // stereo, 0.5 s
@@ -51,14 +52,22 @@ sealed partial class Haptics : IDisposable
     readonly Random _rng = new(1);
 
     public string Device { get; }
+    public int Channels { get; }
+    public int SampleRate { get; }
 
-    Haptics(MMDevice dev, int pid)
+    public readonly record struct AudioEndpointInfo(string Name, int Channels, int SampleRate, int BitsPerSample, bool IsFloat, bool MatchedFallback);
+
+    Haptics(MMDevice dev, int pid, float initialSoundGain)
     {
+        _dev = dev;
         Device = dev.FriendlyName;
+        SoundGain = initialSoundGain;
         if (pid != 0) { _in = ProcessLoopback.Open(pid); _in.Data += OnCapture; } // 0: no game sound (demo)
         // The device's own mix format (WaveFormatExtensible, 32-bit float, quad channel mask): the only
         // 4-channel format shared mode is sure to take.
         var mix = dev.AudioClient.MixFormat;
+        Channels = mix.Channels;
+        SampleRate = mix.SampleRate;
         if (mix.BitsPerSample != 32) throw new NotSupportedException($"mix format {mix} is not 32-bit float");
         var provider = new Provider(this, mix);
         _out = new WasapiOut(dev, AudioClientShareMode.Shared, true, 10);
@@ -66,34 +75,103 @@ sealed partial class Haptics : IDisposable
         _out.PlaybackStopped += (_, _) => Stopped = true;
     }
 
-    /// DualSense audio endpoint with 4 channels (Windows "Quadraphonic"), or null.
-    public static MMDevice? FindDevice()
+    static bool IsDualSensePrimary(string name) => name.Contains("DualSense", StringComparison.OrdinalIgnoreCase);
+    static bool IsDualSenseFallback(string name) => name.Contains("Wireless Controller", StringComparison.OrdinalIgnoreCase);
+
+    /// Inspects active render endpoints for a DualSense USB audio device (read-only; never plays audio).
+    /// Prefers "DualSense" with >= 4 channels, then falls back to "Wireless Controller" with >= 4 channels.
+    /// Also returns a non-quad match if found so callers can tell the user it is currently set to Stereo.
+    public static (AudioEndpointInfo? Quad, AudioEndpointInfo? NonQuad) InspectDevices()
     {
+        AudioEndpointInfo? primaryQuad = null, fallbackQuad = null, primaryOther = null, fallbackOther = null;
         using var en = new MMDeviceEnumerator();
         foreach (var d in en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-            if (d.FriendlyName.Contains("DualSense", StringComparison.OrdinalIgnoreCase) && d.AudioClient.MixFormat.Channels >= 4)
-                return d;
-        return null;
+        {
+            using (d)
+            {
+                string name;
+                try { name = d.FriendlyName; } catch { continue; }
+                bool primary = IsDualSensePrimary(name);
+                bool fallback = !primary && IsDualSenseFallback(name);
+                if (!primary && !fallback) continue;
+                try
+                {
+                    var mix = d.AudioClient.MixFormat;
+                    bool isFloat = mix.Encoding == WaveFormatEncoding.IeeeFloat
+                        || (mix is WaveFormatExtensible ext && ext.SubFormat == new Guid("00000003-0000-0010-8000-00aa00389b71"));
+                    var info = new AudioEndpointInfo(name, mix.Channels, mix.SampleRate, mix.BitsPerSample, isFloat, fallback);
+                    if (mix.Channels >= 4)
+                    {
+                        if (primary) primaryQuad ??= info;
+                        else fallbackQuad ??= info;
+                    }
+                    else
+                    {
+                        if (primary) primaryOther ??= info;
+                        else fallbackOther ??= info;
+                    }
+                }
+                catch { }
+            }
+        }
+        return (primaryQuad ?? fallbackQuad, primaryOther ?? fallbackOther);
     }
 
-    public static Haptics? Start(int lichiiPid, out string error)
+    /// DualSense audio endpoint with 4 channels (Windows "Quadraphonic"), or null.
+    /// Prefers "DualSense" >= 4 ch; falls back to "Wireless Controller" >= 4 ch for locales/drivers that omit "DualSense".
+    public static MMDevice? FindDevice()
+    {
+        MMDevice? fallback = null;
+        using var en = new MMDeviceEnumerator();
+        foreach (var d in en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+        {
+            string name;
+            try { name = d.FriendlyName; } catch { d.Dispose(); continue; }
+            bool primary = IsDualSensePrimary(name);
+            bool isFallback = !primary && IsDualSenseFallback(name);
+            if (!primary && !isFallback) { d.Dispose(); continue; }
+            int ch;
+            try { ch = d.AudioClient.MixFormat.Channels; } catch { d.Dispose(); continue; }
+            if (ch >= 4)
+            {
+                if (primary)
+                {
+                    fallback?.Dispose();
+                    return d;
+                }
+                if (fallback == null) { fallback = d; continue; }
+            }
+            d.Dispose();
+        }
+        return fallback;
+    }
+
+    public static Haptics? Start(int targetPid, out string error, float initialSoundGain = 1f)
     {
         error = "";
         var dev = FindDevice();
         if (dev == null)
         {
-            error = "DualSense audio device with 4 channels not found (USB needed; Sound settings: DualSense speaker = Quadraphonic).";
+            var (_, nonQuad) = InspectDevices();
+            error = nonQuad is { } nq
+                ? $"Found \"{nq.Name}\" with {nq.Channels} ch @ {nq.SampleRate} Hz (Stereo), but 4 channels (Quadraphonic) are required. Open mmsys.cpl -> select it -> Configure -> Quadraphonic."
+                : "DualSense audio device with 4 channels not found (USB cable needed; open mmsys.cpl -> DualSense speaker -> Configure -> Quadraphonic).";
             return null;
         }
         try
         {
-            var h = new Haptics(dev, lichiiPid);
+            var h = new Haptics(dev, targetPid, initialSoundGain);
             h._in?.Start();
             h._out.Play();
             h.Play(Fx.Hello);
             return h;
         }
-        catch (Exception e) { error = e.Message + " @ " + string.Join(" < ", (e.StackTrace ?? "").Split('\n').Take(3).Select(l => l.Trim())); return null; }
+        catch (Exception e)
+        {
+            dev.Dispose();
+            error = e.Message + " @ " + string.Join(" < ", (e.StackTrace ?? "").Split('\n').Take(3).Select(l => l.Trim()));
+            return null;
+        }
     }
 
     void OnCapture(float[] buf, int frames)
@@ -129,7 +207,7 @@ sealed partial class Haptics : IDisposable
     /// instead of numbing; rhythms and meters (steps, grips, ticks, notes, beats) always stay at full strength.
     float Habit(Fx fx)
     {
-        if (fx is Fx.Grip or Fx.Footstep or Fx.Puddle or Fx.NoteOn or Fx.MenuTick or Fx.ItemTick or Fx.TextTick or Fx.Heartbeat or Fx.Ping
+        if (fx is Fx.Grip or Fx.Step or Fx.Footstep or Fx.Puddle or Fx.NoteOn or Fx.MenuTick or Fx.ItemTick or Fx.TextTick or Fx.Heartbeat or Fx.Ping
             or Fx.Sparkle or Fx.Coin or Fx.ProfileTick or Fx.TimerTick or Fx.Detent or Fx.AimTick or Fx.Swing or Fx.SwingHeavy or Fx.ChainJump or Fx.Peck or Fx.Debris or Fx.Hello
             or Fx.EnemyHit or Fx.Hit or Fx.ShieldBlock or Fx.Blocked or Fx.Finisher) // combat stays punchy
             return 1;
@@ -166,8 +244,9 @@ sealed partial class Haptics : IDisposable
     const float RefLow = 0.12f, RefMid = 0.08f, RefHigh = 0.04f;     // full-scale transient per band
     const float FloorLow = 0.012f, FloorMid = 0.008f, FloorHigh = 0.004f; // below this: silence
 
-    float SoundSide(Side s, float x, float bright, bool right)
+    float SoundSide(Side s, float x, float bright, bool right, float soundGain)
     {
+        if (soundGain <= 0.001f) return 0;
         float low = s.Lp2.Run(s.Lp1.Run(x));
         float mid = s.MLp.Run(s.MHp.Run(x));
         float high = s.Hp2.Run(s.Hp1.Run(x));
@@ -195,7 +274,7 @@ sealed partial class Haptics : IDisposable
         float lowImp = gL * eL / Math.Max(_normLow, RefLow);
         if (lowImp > LowImpact) LowImpact = lowImp; // big booms: the daemon shakes the triggers too
         if (Muffle) { outHigh *= 0.2f; outMid *= 0.55f; outLow *= 1.3f; } // underwater: everything dull and heavy
-        return (outLow + outMid + outHigh) * SoundGain;
+        return (outLow + outMid + outHigh) * soundGain;
     }
 
     /// 0 for steady sound or below the floor, rising to 1 as the band jumps well above its recent level.
@@ -218,6 +297,9 @@ sealed partial class Haptics : IDisposable
         // no texture wanted and none fading out: skip the whole texture engine for this block
         bool loopsIdle = _grains.Count == 0;
         if (loopsIdle) for (int i = 0; i < _loopLvl.Length; i++) if (Loops[i] != 0 || _loopLvl[i] > 0.001f) { loopsIdle = false; break; }
+        float sg = SoundGain;
+        bool soundOn = sg > 0.001f;
+        if (!soundOn) { Impact = 0; LowImpact = 0; ImpactL = 0; ImpactR = 0; }
         lock (_lock)
         {
             // keep latency low: never more than ~25 ms behind the game
@@ -227,9 +309,14 @@ sealed partial class Haptics : IDisposable
                 float inL = 0, inR = 0;
                 if (_r < _w) { long k = (_r % Rate) * 2; inL = _ring[k]; inR = _ring[k + 1]; _r++; }
 
-                // brightness: share of high band in the mix (metal/gravel crisp, earth/wood dull)
-                float bright = Math.Clamp(_l.HighF.Value / (_l.MidF.Value + _l.HighF.Value + 1e-6f), 0, 1);
-                float l = SoundSide(_l, inL, bright, false) * _duckLvl, r = SoundSide(_r2, inR, bright, true) * _duckLvl;
+                float l = 0, r = 0;
+                if (soundOn)
+                {
+                    // brightness: share of high band in the mix (metal/gravel crisp, earth/wood dull)
+                    float bright = Math.Clamp(_l.HighF.Value / (_l.MidF.Value + _l.HighF.Value + 1e-6f), 0, 1);
+                    l = SoundSide(_l, inL, bright, false, sg) * _duckLvl;
+                    r = SoundSide(_r2, inR, bright, true, sg) * _duckLvl;
+                }
 
                 // bow draw: creaking string under the right hand, tension builds while aiming
                 _t += 1.0 / Rate;
@@ -299,6 +386,7 @@ sealed partial class Haptics : IDisposable
     {
         try { _out.Stop(); } catch { }
         _out.Dispose();
+        _dev.Dispose();
         _in?.Dispose();
     }
 }

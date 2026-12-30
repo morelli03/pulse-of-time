@@ -1,29 +1,159 @@
 ﻿using PulseOfTime;
 
 // Usage:
-//   PulseOfTime                 (or "run") game-aware triggers for OoT in Lichii; add --debug for state lines
+//   PulseOfTime                 (or "run") game-aware triggers/haptics for OoT in Triforce, Lichii or Fritchii; add --debug for state lines
+//   PulseOfTime doctor          (or "triforce-check") read-only one-screen health report (process, memory, OoT, DualSense, loopback)
 //   PulseOfTime state [sec]     print the OoT state the daemon sees (no controller needed)
 //   PulseOfTime test            cycles through each effect on R2 and L2 (3 s each), then turns them off
 //   PulseOfTime off             both triggers back to normal
 //   PulseOfTime meminfo | scan ... | watch ...   memory research tools
 //   PulseOfTime calibrate [fx ...]   rate every effect on the controller (D-pad up/down), saved to tuning.json
 //   PulseOfTime replay [file] [speed]  feel a recorded session again (pulse-fx.log)
-//   run options: --no-haptics, --gain 1.0 (all haptics), --sound 1.0 (game sound layer), --music 1.0 (0 = don't hold back sustained sound)
+//   run options: --selective (physical gameplay only: no music loopback/radar/ambient/menu ticks, adds procedural footsteps, uses tuning-selective.json),
+//                --footsteps, --no-haptics, --no-lights, --gain 1.0 (all haptics), --sound 1.0 (game sound layer), --music 1.0 (0 = don't hold back sustained sound)
+if (args.Length > 0 && args[0] is "--help" or "-h" or "help")
+{
+    Console.WriteLine("Pulse of Time — PS5-style DualSense haptics, adaptive triggers & lights for OoT 1.1.1 (Triforce / Lichii / Fritchii)");
+    Console.WriteLine("Usage:");
+    Console.WriteLine("  PulseOfTime [run] [--selective] [--footsteps] [--debug] [--no-haptics] [--no-lights] [--gain F] [--sound F] [--music F] [--ambient F]");
+    Console.WriteLine("    --selective                         Physical gameplay haptics only (music loopback, radar, ambient & menu ticks off; procedural footsteps on; tuning-selective.json)");
+    Console.WriteLine("  PulseOfTime doctor | triforce-check   Read-only health check (process, arena, main, Link, GameData, DualSense, loopback)");
+    Console.WriteLine("  PulseOfTime state [sec]               Read-only OoT live state check");
+    Console.WriteLine("  PulseOfTime meminfo [from to]         Read-only guest memory layout overview");
+    Console.WriteLine("  PulseOfTime verbs [sec] | enemies [sec] | gd probe | calibrate | demo | replay | input | off | test");
+    return 0;
+}
+
 if (args.Length == 0 || args[0] is "run" || args[0].StartsWith("--")) return Daemon.Run(args);
+
+if (args[0] is "doctor" or "triforce-check")
+{
+    Console.WriteLine("=== Pulse of Time Diagnostic (read-only) ===");
+    int issues = 0;
+    void Line(string label, bool ok, string detail)
+    {
+        if (!ok) issues++;
+        Console.WriteLine($"  [{(ok ? "OK" : "!!")}] {label,-22}: {detail}");
+    }
+
+    // 1. Target process & guest memory
+    using var gm = GuestMemory.Attach();
+    if (gm == null)
+    {
+        string hint = GuestMemory.LastAttachError == 5
+            ? "OpenProcess ACCESS_DENIED (error 5) — target process may be running as Administrator."
+            : "Triforce / Lichii / Fritchii not running.";
+        Line("Target Process", false, hint);
+    }
+    else
+    {
+        Line("Target Process", true, $"{gm.ProcessName} (PID {gm.Pid}, mode={(gm.IsTriforce ? "Triforce MEM_PRIVATE" : "Emulator MEM_MAPPED")})");
+        ulong totalBytes = 0; int regCount = 0;
+        foreach (var (_, sz) in gm.GuestRegions()) { totalBytes += sz; regCount++; }
+        Line("Guest Arena", gm.Arena != 0, gm.Arena != 0
+            ? $"0x{gm.Arena:X} ({regCount} readable committed regions, {totalBytes >> 20} MiB)"
+            : "512 GiB guest arena not found yet (game still starting?)");
+
+        if (gm.Arena != 0)
+        {
+            var oot = new Oot(gm);
+            bool foundMain = oot.FindMain();
+            Line("OoT 1.1.1 Main/MOD0", foundMain, foundMain
+                ? $"main 0x{oot.Main:X} (MOD0 verified at +0x3C4705C)"
+                : "MOD0 signature not found (expected OoT Switch 2 1.1.1 build E0F3CCFA)");
+
+            if (foundMain)
+            {
+                var s = oot.Read();
+                Line("Link Actor", s.InGame, s.InGame
+                    ? $"0x{oot.Link:X}  HP {s.Life}/{s.LifeMax}  pos ({s.X:F1}, {s.Y:F1}, {s.Z:F1})  speed {s.SpeedH:F1}  verb0={Verbs.Name(oot.Verb(0))}"
+                    : $"not in game yet (actor=0x{oot.Link:X}, load a save)");
+
+                var gd = new GameData(gm, oot.Main);
+                int nInt = gd.Count(GameData.Kind.Int), nBool = gd.Count(GameData.Kind.Bool), nEnum = gd.Count(GameData.Kind.Enum);
+                string map = gd.Str(GameData.Hash("Sequence_CurrentBanc")) ?? "(none)";
+                bool? loading = gd.Bool(GameData.Hash("Sequence_IsLoadingBanc"));
+                bool? paused = gd.Bool(GameData.Hash("Sequence_IsPause"));
+                bool? child = gd.Bool(GameData.Hash("Sequence_IsChildhood"));
+                Line("GameDataMgr", nInt > 500 && nBool > 5000,
+                    $"Int={nInt} Bool={nBool} Enum={nEnum}  map='{map}' child={child} pause={paused} loading={loading}");
+
+                ulong evPrimary = oot.EventMgrPtr, evAlt = oot.AltEventMgrPtr;
+                string evPrimaryStr = oot.PrimaryEventName();
+                Line("EventMgr", evPrimary != 0 || evAlt != 0,
+                    $"primary(0x4E94840)=0x{evPrimary:X} '{evPrimaryStr}' | tap(0x4C7E090)=0x{evAlt:X} (match={evPrimary == evAlt && evPrimary != 0})");
+
+                var eye = oot.CameraEye();
+                Line("Camera", eye != null && s.FovDeg > 0,
+                    eye is { } e ? $"FOV {s.FovDeg:F1} deg  eye ({e.x:F1}, {e.y:F1}, {e.z:F1})" : $"FOV {s.FovDeg:F1} deg  eye=null");
+
+                ulong actorMgr = gm.ReadU64(oot.Main + 0x4E90D90);
+                ulong actorRoot = actorMgr != 0 ? gm.ReadU64(actorMgr + 0x38) : 0;
+                Line("ActorMgr Tree", actorMgr != 0 && actorRoot != 0, $"mgr=0x{actorMgr:X} root=0x{actorRoot:X}");
+            }
+
+            // Read-only WASAPI ProcessLoopback activation check (captures no audio, plays no audio)
+            try
+            {
+                using var lb = ProcessLoopback.Open(gm.Pid);
+                Line("ProcessLoopback", true, $"VAD\\Process_Loopback OK for PID {gm.Pid} (48 kHz stereo float)");
+            }
+            catch (Exception ex)
+            {
+                Line("ProcessLoopback", false, $"{ex.GetType().Name}: {ex.Message}");
+            }
+        }
+    }
+
+    // 2. DualSense HID (read-only open+close, zero output reports sent)
+    using (var dsh = DualSense.Open())
+    {
+        if (dsh == null)
+            Line("DualSense HID", false, "Not found (connect DualSense via USB; close DS4Windows/DSX/reWASD if active)");
+        else
+            Line("DualSense HID", !dsh.Bluetooth, dsh.Bluetooth
+                ? $"Connected via Bluetooth (triggers/lights work, but USB cable is required for 4-ch HD haptics)"
+                : $"Connected via USB (inLen={dsh.InLen})");
+    }
+
+    // 3. DualSense 4-ch Audio Endpoint (read-only enumeration, plays no audio)
+    var (quad, nonQuad) = Haptics.InspectDevices();
+    if (quad is { } q)
+        Line("DualSense Audio", q.BitsPerSample == 32 && q.IsFloat,
+            $"\"{q.Name}\" ({q.Channels} ch, {q.SampleRate} Hz, {q.BitsPerSample}-bit {(q.IsFloat ? "float" : "int")}{(q.MatchedFallback ? ", fallback match" : "")})");
+    else if (nonQuad is { } nq)
+        Line("DualSense Audio", false,
+            $"Found \"{nq.Name}\" with {nq.Channels} ch @ {nq.SampleRate} Hz — set to Quadraphonic (4 ch) in mmsys.cpl -> Configure");
+    else
+        Line("DualSense Audio", false, "No active DualSense / Wireless Controller playback endpoint found (USB required)");
+
+    if (gm != null && gm.IsTriforce)
+    {
+        Console.WriteLine();
+        Console.WriteLine("Triforce recommended settings (to avoid controller contention):");
+        Console.WriteLine("  - Triforce Options -> Controls -> Vibration            = Off");
+        Console.WriteLine("  - Triforce Options -> Controls -> DualSense HD Haptics = Off");
+        Console.WriteLine("  - DualSense speaker (ch 0/1) can remain enabled if desired.");
+        Console.WriteLine("  - If Steam is open, disable Steam Input for PlayStation controllers.");
+    }
+    Console.WriteLine(issues == 0 ? "\nAll checks passed." : $"\nFinished with {issues} item(s) needing attention.");
+    return issues == 0 ? 0 : 1;
+}
 
 if (args[0] == "state")
 {
     using var gm = GuestMemory.Attach();
-    if (gm == null || gm.Arena == 0) { Console.Error.WriteLine("emulator (Lichii/Fritchii) or game not running, or guest arena not found."); return 1; }
+    if (gm == null || gm.Arena == 0) { Console.Error.WriteLine("Target (Triforce/Lichii/Fritchii) or game not running, or guest arena not found."); return 1; }
     var oot = new Oot(gm);
     if (!oot.FindMain()) { Console.Error.WriteLine("OoT 1.1.1 (E0F3CCFA) main not found."); return 1; }
-    Console.WriteLine($"main at 0x{oot.Main:X}");
+    Console.WriteLine($"target {gm.ProcessName} (pid {gm.Pid}) arena 0x{gm.Arena:X} main 0x{oot.Main:X}");
+    Console.WriteLine($"eventMgr primary(0x4E94840)=0x{oot.EventMgrPtr:X} '{oot.PrimaryEventName()}' | tap(0x4C7E090)=0x{oot.AltEventMgrPtr:X} (match={oot.EventMgrPtr == oot.AltEventMgrPtr && oot.EventMgrPtr != 0})");
     var until = DateTime.Now.AddSeconds(args.Length > 1 ? double.Parse(args[1]) : 1);
     string prev = "";
     do
     {
         var s = oot.Read();
-        string line = $"ingame {s.InGame} life {s.Life}/{s.LifeMax} fov {s.FovDeg:F1} vel {s.Vx:F1} {s.Vy:F1} {s.Vz:F1} speed {s.SpeedH:F1}";
+        string line = $"ingame {s.InGame} life {s.Life}/{s.LifeMax} fov {s.FovDeg:F1} vel {s.Vx:F1} {s.Vy:F1} {s.Vz:F1} speed {s.SpeedH:F1} event '{oot.EventName()}'";
         if (line != prev) Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
         prev = line; Thread.Sleep(16);
     } while (DateTime.Now < until);
@@ -247,8 +377,9 @@ if (args[0] == "verbs")
         var s = oot.Read();
         var w = oot.World();
         string line = string.Join(" | ", Enumerable.Range(0, 5).Select(i => Verbs.Name(oot.Verb(i)))) + $"  item {w.UsingItem}/{w.SelectedItem} indoor {w.Indoor} roof {w.UnderRoof} time {w.Seconds / 3600:00}:{w.Seconds / 60 % 60:00}";
-        string anims = string.Join(", ", oot.Anims().Select(a => a.name)) + $"] event [{oot.EventName()}] eye [{oot.CameraEye()}";
-        if (line + anims != last) Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}  anim [{anims}] frames [{string.Join(",", oot.Anims().Select(a => a.frame.ToString("F1")))}] pos {s.X:F2},{s.Y:F2},{s.Z:F2}");
+        var animsNow = oot.Anims();
+        string anims = string.Join(", ", animsNow.Select(a => a.name)) + $"] phase [{oot.LastAnimPhase:F3}] event [{oot.EventName()}] eye [{oot.CameraEye()}";
+        if (line + anims != last) Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}  anim [{anims}] frames [{string.Join(",", animsNow.Select(a => a.frame.ToString("F1")))}] pos {s.X:F2},{s.Y:F2},{s.Z:F2}");
         last = line + anims; Thread.Sleep(16);
     }
     return 0;
@@ -435,7 +566,7 @@ if (args[0] == "gd")
 if (args.FirstOrDefault() is "scan" or "watch")
 {
     using var gm = GuestMemory.Attach();
-    if (gm == null || gm.Arena == 0) { Console.Error.WriteLine("emulator (Lichii/Fritchii) or game not running, or guest arena not found."); return 1; }
+    if (gm == null || gm.Arena == 0) { Console.Error.WriteLine("Target (Triforce/Lichii/Fritchii) or game not running, or guest arena not found."); return 1; }
     if (args[0] == "scan") return Scanner.Run(gm, args[1..]);
     // watch <va hex> <u8|u16|u32|f32> [seconds]: print the value whenever it changes
     ulong va = Convert.ToUInt64(args[1], 16); string t = args.Length > 2 ? args[2] : "u32";
@@ -454,8 +585,8 @@ if (args.FirstOrDefault() is "scan" or "watch")
 if (args.FirstOrDefault() == "meminfo")
 {
     using var gm = GuestMemory.Attach();
-    if (gm == null) { Console.Error.WriteLine("emulator (Lichii/Fritchii) not running / no access."); return 1; }
-    Console.WriteLine($"pid {gm.Pid}  arena 0x{gm.Arena:X}  backing 0x{gm.Backing:X} size {gm.BackingSize >> 20} MiB");
+    if (gm == null) { Console.Error.WriteLine($"Target (Triforce/Lichii/Fritchii) not running / no access (Win32 error {GuestMemory.LastAttachError})."); return 1; }
+    Console.WriteLine($"target {gm.ProcessName}  pid {gm.Pid}  arena 0x{gm.Arena:X}  backing 0x{gm.Backing:X} size {gm.BackingSize >> 20} MiB");
     // Large regions overview
     foreach (var r in gm.Regions().Where(r => r.State != 0x10000 && r.Size >= (256UL << 20)))
         Console.WriteLine($"  0x{r.Base:X12} {r.Size >> 20,9} MiB state {r.State:X} prot {r.Protect:X} type {r.Type:X} alloc 0x{r.AllocBase:X}");

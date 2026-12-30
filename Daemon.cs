@@ -46,9 +46,33 @@ static class Daemon
     static readonly (string name, uint hash)[] KillCounts = GameNames.Enemies.Select(n => (n, GameData.Hash("DefeatedEnemyNum." + n))).ToArray();
 
     static readonly byte[] Off = Effects.Off();
+    static readonly string[] NoStepVerbs =
+    {
+        "Rolling", "Slide", "SlippingDown", "Jump", "StepJump", "BackFlip", "SideStep", "Fall",
+        "AnimalGlide", "ContinuousJump01", "ContinuousJump02", "TurnJump", "WallJump",
+        "JumpToCeiling", "JumpOffCeiling", "JumpAttack", "FallAttack",
+    };
+    static readonly string[] WalkVerbs =
+    {
+        "Walk", "Run", "WalkBackwards", "Strafe", "FastStrafe", "Strafe2",
+        "LockOnMove", "LockOnFrontMove", "LockOnBackMove", "Dash", "BattleRun",
+    };
+    static bool IsNonStepAnim(string a) => a.Length > 0 && (
+        a.StartsWith("Wait", StringComparison.Ordinal) || a.StartsWith("Cut", StringComparison.Ordinal)
+        || a.StartsWith("Charge", StringComparison.Ordinal) || a.StartsWith("Evt", StringComparison.Ordinal)
+        || a is "Brake" or "LockOnBrake" or "Turn" or "LockOnTurn" or "WallHit" or "Land" or "SideStepLand" or "SlideLand");
+    static bool IsLightSlashAnim(string a) => a is "CutS1" or "CutS2" or "CutS3" or "CutS4" or "CutS5" or "CutS6" or "CutSF"
+        or "CutReverse" or "CutReverseQuick" or "CutHorizonatlFromRight" or "StepCut";
+    static bool IsSpinChargeAnim(string a) => a is "ChargeWait" or "ChargeMove" or "ChargeSt" or "ChargeRight";
+    static bool IsSpinReleaseAnim(string a) => a is "ChargeAttack" or "ChargeAttackReverse";
+    static readonly string[] ActionsHandledAttacks =
+    {
+        "JumpAttack", "FallAttack", "RideJumpAttack", "ThrustAttack",
+        "DashAttack", "LargeAttack", "DodgeAttack", "InterruptHammer",
+    };
 
-    // controller buttons (DualSense.Buttons): Switch Y = Square (attack), A = Circle, B = Cross, X = Triangle (jump), L/R = L1/R1
-    const int BSquare = 1, BCross = 2, BCircle = 4, BL1 = 16, BR1 = 32;
+    // controller buttons (DualSense.Buttons) for pause navigation (classic mode)
+    const int BCross = 2, BCircle = 4, BL1 = 16, BR1 = 32;
 
     /// Left stick as one of 8 directions (0 up, clockwise), or -1 near the centre.
     static int StickDir(int x, int y)
@@ -65,12 +89,19 @@ static class Daemon
         using var single = new Mutex(true, "PulseOfTime.Daemon", out bool firstCopy);
         if (!firstCopy) { Console.WriteLine("Already running (another window has it). Close that one first."); Thread.Sleep(5000); return 1; }
         bool debug = args.Contains("--debug"), haptics = !args.Contains("--no-haptics"), lightsOn = !args.Contains("--no-lights");
+        bool selective = args.Contains("--selective"), footsteps = selective || args.Contains("--footsteps");
+        bool hasSoundArg = Array.IndexOf(args, "--sound") >= 0, hasAmbientArg = Array.IndexOf(args, "--ambient") >= 0;
+        if (selective) Tuning.SetProfile("tuning-selective.json", new() { ["sound.layer"] = 0f, ["fx.Step"] = 1.0f });
         float Opt(string name, float def) { int i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? float.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture) : def; }
-        float gain = Opt("--gain", 1f), sound = Opt("--sound", 1f), music = Opt("--music", 1f), ambient = Opt("--ambient", 0.6f);
+        float gain = Opt("--gain", 1f);
+        float sound = hasSoundArg ? Opt("--sound", 1f) : (selective ? 0f : 1f);
+        float music = Opt("--music", 1f);
+        float ambient = hasAmbientArg ? Opt("--ambient", 0.6f) : (selective ? 0f : 0.6f);
+        float BaseSoundGain() => selective ? (hasSoundArg ? sound : Tuning.Get("sound.layer", 0f)) : sound * Tuning.Get("sound.layer");
 
         Haptics? hx = null; int hxPid = 0;
         DualSense? ds = null; GuestMemory? gm = null; Oot? oot = null; GameData? gd = null; Combat? cb = null;
-        var scene = new Scene(); var act = new Actions(); var mom = new Moments();
+        var scene = new Scene(); var act = new Actions { Selective = selective }; var mom = new Moments();
         // every effect is written down, so a session can be felt again without the game ("PulseOfTime replay")
         var fxLog = TryOpen(Path.Combine(AppContext.BaseDirectory, "pulse-fx.log"));
         var fxClock = Stopwatch.StartNew();
@@ -84,7 +115,8 @@ static class Daemon
         long nextRetry = 0, lastSend = 0, nextLevel = 0, nextStrings = 0, nextFlags = 0, nextKills = 0, nextWorld = 0;
         long aimSince = -1, aimEnd = -1, nextBeat = 0, rideSince = -1, airMinVy = 0;
         long flashUntil = 0, deadUntil = 0, deadAt = -1, jolt = 0, rTick = 0, lKick = 0, gallopSpur = 0, celebrateUntil = 0;
-        long squareDown = -1, lastSwing = 0;
+        long chargeSince = -1, lastSwing = 0, lastSpinRelease = -10000;
+        string prevSwordAnim = ""; float prevSlashFrame = 0; bool wasSpinRelease = false;
         float minVy = 0, prevSpeed = 0, charge = 0;
         (byte r, byte g, byte b) flash = default; int flashMs = 1;
         int lastLife = -1, lastAmmo = -1, lastRupee = -1, lastMp = -1, lastMaxLife = -1, swingDir = 1;
@@ -97,17 +129,20 @@ static class Daemon
         bool wasPaused = false; int prevDir = -1, prevL2b = 0, prevR2b = 0, lastSel = -1, lastHour = -1; long navRepeat = 0;
         string prevShield = "", prevBoot = "", prevArmor = "", prevWeapon = "";
         long nextSonar = 0, heatSince = -1, nextHeat = 0, nextDrop = 0, lastHoofBeat = -1, nextSearchPing = 0, lastHealFx = 0, lastFillFx = 0; double stepPh = 0;
-        long braceUntil = 0, nextTelegraph = 0, lensUntil = 0, lastMpDrop = 0, fuseUntil = 0, ledShowUntil = 0; double ironPh = 0; float ledShow = 0;
+        long braceUntil = 0, nextTelegraph = 0, lensUntil = 0, lastMpDrop = 0, fuseUntil = 0, ledShowUntil = 0; double ironPh = 0, walkStepPh = 0.35; float ledShow = 0;
+        float prevAnimPhase = float.NaN; string prevStepAnim = ""; long lastPhaseMoveAt = 0, lastStepActiveAt = 0, lastStepFiredAt = 0; int stepFoot = 0;
         long atkAt = -10000, ledChipUntil = 0, nextAudioTick = 0, nextSparkle = 0, touchStart = -1, ledLevelUntil = 0;
         float atkSide = 0, atkFront = 1; int comboN = 0, touchY0 = 0, touchSteps = 0; bool touchMoved = false;
         int lastNuts = -1, lastBombs = -1, lastChus = -1, lastSticks = -1;
         bool lastChild = false, wasAiming = false, dryClicked = false, flagsReady = false, killsReady = false, wasAimingNock = false;
         var flagState = new Dictionary<uint, bool>(); var killState = new Dictionary<uint, int>();
         var recentKills = new Dictionary<string, long>();
-        string shield = "", boot = "", armor = "", weapon = "", lastDbg = "", lastErr = ""; bool saidPad = false, saidGame = false; string touchKey = "master";
+        string shield = "", boot = "", armor = "", weapon = "", lastDbg = "", lastErr = ""; bool saidPad = false, saidGame = false, saidTriforceNote = false; string touchKey = "master";
         bool quit = false;
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; quit = true; };
         Console.WriteLine("Pulse of Time is running. Close this window or press Ctrl+C to stop (the controller goes back to normal).");
+        if (selective)
+            Console.WriteLine($"Mode: SELECTIVE (music/audio loopback {(BaseSoundGain() <= 0.001f ? "off" : $"on ({BaseSoundGain():F2})")}, radar/ambient/menu ticks off, procedural footsteps on; tuning: {Tuning.FileName})");
 
         while (!quit)
         {
@@ -126,17 +161,7 @@ static class Daemon
                         Console.WriteLine($"DualSense connected ({(ds.Bluetooth ? "Bluetooth" : "USB")}).");
                         sentR = sentL = null; sentLights = null;
                     }
-                    var lichii = GuestMemory.FindEmulator();
-                    if (hx != null && hx.Stopped) { Console.WriteLine("Haptics device lost, reconnecting."); hx.Dispose(); hx = null; hxPid = 0; }
-                    if (haptics && lichii != null && (hx == null || hxPid != lichii.Id))
-                    {
-                        hx?.Dispose();
-                        hx = Haptics.Start(lichii.Id, out var err);
-                        hxPid = hx != null ? lichii.Id : 0;
-                        if (hx != null) { hx.Gain = gain; hx.SoundGain = sound; hx.MusicSuppress = music; Console.WriteLine($"Haptics on: {hx.Device}"); }
-                        else Console.WriteLine($"Haptics off: {err}");
-                    }
-                    if (gm == null || Process.GetProcesses().All(p => p.Id != gm.Pid) || gm.Arena == 0 || (oot != null && !oot.StillThere()))
+                    if (gm == null || !gm.IsAlive() || gm.Arena == 0 || (oot != null && !oot.StillThere()))
                     {
                         cb?.Dispose(); gm?.Dispose(); gm = GuestMemory.Attach(); oot = null; gd = null; cb = null;
                     }
@@ -147,14 +172,34 @@ static class Daemon
                         {
                             oot = o; gd = new GameData(gm, o.Main); cb = new Combat(gm, o.Main);
                             flagsReady = killsReady = false; selfTestAt = now + 3000;
-                            Console.WriteLine($"OoT found (main at 0x{o.Main:X}).");
+                            Console.WriteLine($"OoT found in {gm.ProcessName} (PID {gm.Pid}, arena 0x{gm.Arena:X}, main 0x{o.Main:X}).");
+                            if (gm.IsTriforce && !saidTriforceNote)
+                            {
+                                Console.WriteLine("Triforce tip: set Controls -> Vibration = Off and DualSense HD Haptics = Off in Triforce to avoid trigger/haptic contention (DualSense speaker on ch 0/1 can stay on).");
+                                saidTriforceNote = true;
+                            }
                         }
                         else { gm.Dispose(); gm = null; }
+                    }
+                    int audioPid = gm != null && gm.Arena != 0 ? gm.Pid : 0;
+                    if (audioPid == 0)
+                    {
+                        using var targetProc = GuestMemory.FindEmulator();
+                        audioPid = targetProc?.Id ?? 0;
+                    }
+                    if (hx != null && hx.Stopped) { Console.WriteLine("Haptics device lost, reconnecting."); hx.Dispose(); hx = null; hxPid = 0; }
+                    if (haptics && audioPid != 0 && (hx == null || hxPid != audioPid))
+                    {
+                        hx?.Dispose();
+                        hx = Haptics.Start(audioPid, out var err, BaseSoundGain());
+                        hxPid = hx != null ? audioPid : 0;
+                        if (hx != null) { hx.Gain = gain * Tuning.Get("master"); hx.SoundGain = BaseSoundGain(); hx.MusicSuppress = music; Console.WriteLine($"Haptics on: {hx.Device} ({hx.Channels} ch, {hx.SampleRate} Hz, loopback PID {audioPid})"); }
+                        else Console.WriteLine($"Haptics off: {err}");
                     }
                     nextRetry = now + 2000;
                     // say once what is still missing, so a first start never looks like nothing happens
                     if (ds == null && !saidPad) { Console.WriteLine("Waiting for the DualSense (connect it with a USB cable)..."); saidPad = true; }
-                    if (oot == null && !saidGame && now > 2500) { Console.WriteLine("Waiting for Lichii or Fritchii with Ocarina of Time 1.1.1 (load a save)..."); saidGame = true; }
+                    if (oot == null && !saidGame && now > 2500) { Console.WriteLine("Waiting for Triforce, Lichii or Fritchii with Ocarina of Time 1.1.1 (load a save)..."); saidGame = true; }
                 }
 
                 var s = oot?.Read() ?? default;
@@ -164,7 +209,7 @@ static class Daemon
                 {
                     selfTestAt = 0;
                     void Check(string what, bool ok, string fix) => Console.WriteLine($"  [{(ok ? "ok" : "!!")}] {what}{(ok ? "" : "  -> " + fix)}");
-                    Console.WriteLine("Self-test:");
+                    Console.WriteLine($"Self-test ({gm?.ProcessName ?? "?"}, PID {gm?.Pid ?? 0}):");
                     Check("DualSense over USB", ds != null && !ds.Bluetooth, "connect it with a USB cable (voice-coil haptics need USB)");
                     Check("haptics device (4 channels)", hx != null, "Sound settings: DualSense speaker as Quadraphonic");
                     Check("game build 1.1.1 (E0F3CCFA)", oot.StillThere(), "other game version: offsets need updating");
@@ -172,9 +217,9 @@ static class Daemon
                     Check("action verbs", Verbs.Name(1) == "Walk" && oot.Verb(0) >= 0, "verb table moved");
                     Check("GameData", gd.Count(GameData.Kind.Int) > 500 && gd.Count(GameData.Kind.Bool) > 5000, "GameData manager moved");
                     Check("camera", oot.CameraEye() != null && s.FovDeg > 0, "camera offsets moved");
-                    Check("event manager", oot.EventName() != null, "EventMgr offset moved");
+                    Check("event manager", oot.EventMgrPtr != 0 || oot.AltEventMgrPtr != 0, "EventMgr offset moved");
                     Check("trigger strength scaling", Effects.Scale(Effects.Feedback(0, 8), 0.75f).SequenceEqual(Effects.Feedback(0, 6)) && Effects.Scale(Effects.Weapon(2, 4, 8), 0.5f).SequenceEqual(Effects.Weapon(2, 4, 4)), "Effects.Scale is broken");
-                    Check("tuning.json", File.Exists(Path.Combine(AppContext.BaseDirectory, "tuning.json")), "will be written on first use");
+                    Check(Tuning.FileName, File.Exists(Tuning.CurrentPath), "will be written on first use");
                     Check("v2 fields (minigames, time travel, water)", gd.Has(GameData.Kind.Int, GameData.Hash("MiniGame_Score")) && gd.Has(GameData.Kind.Bool, GameData.Hash("MiniGame_IsTimerCounting"))
                           && gd.Has(GameData.Kind.Int, GameData.Hash("WaterTemple_Room00_WaterLevel")), "GameData names changed");
                     Check("bottles / sequences (enums)", gd.Enum(GameData.Hash("PlayerStatus.AssignableItem.BottleInfo.BottleA.BottleItem")) != null && gd.Enum(0x4969f026) != null, "enum table moved");
@@ -202,10 +247,9 @@ static class Daemon
                         scene.SetMap(gd.Str(HMap) ?? "", now);
                         nextStrings = now + 500;
                     }
-                    bool iron = boot.Contains("HeavyBoot"), hover = boot.Contains("HoverBoot"), sword = weapon.Length > 0;
+                    bool iron = boot.Contains("HeavyBoot"), hover = boot.Contains("HoverBoot");
                     if (child != lastChild) { lastAmmo = -1; lastChild = child; }
                     bool pressed(int b) => (buttons & b) != 0 && (prevButtons & b) == 0;
-                    bool released(int b) => (buttons & b) == 0 && (prevButtons & b) != 0;
 
                     // ---- enemies: our hits, their deaths ----
                     var hits = !paused && cb != null ? cb.Poll() : new List<Combat.Hit>();
@@ -241,7 +285,7 @@ static class Daemon
                             else if (v is "InterruptParalyze" or "InterruptShock" or "InterruptSleepParalysis" or "Confuse" or "InterruptFrozen") hx?.Play(Fx.Stun, 1, 1, apan);
                             else if ((v.StartsWith("InterruptGuard") || v == "Parry") && now - lastSwing < 500) { hx?.Play(Fx.Blocked, 1, 1, 0.5f); quad.Pulse(now, 0, 8, 80, 90); }
                             // v2: what else enemies do
-                            else if (v is "Search" or "LookAround" or "Observe" && a.Distance < 14 && now >= nextSearchPing) { hx?.Play(Fx.Ping, 0.35f, 1, apan); nextSearchPing = now + 1500; }
+                            else if (!selective && v is "Search" or "LookAround" or "Observe" && a.Distance < 14 && now >= nextSearchPing) { hx?.Play(Fx.Ping, 0.35f, 1, apan); nextSearchPing = now + 1500; }
                             else if (v is "GetAngry" or "Uproar" or "Shout" && a.Distance < 15) { hx?.Play(Fx.Rage, 0.6f + 0.4f * (1 - a.Distance / 15), 1, apan); quad.Pulse(now, atl * 0.5f, atr * 0.5f, 30, 300, 0, true, true); }
                             else if (v is "Flee" or "Cower" or "Demoralized" && a.Distance < 12) hx?.Play(Fx.Relief, 0.8f, 1, apan);
                             if (v is "RangedAttack" or "RangedLargeAttack" && a.Distance < 20)
@@ -315,57 +359,69 @@ static class Daemon
                     }
                     else aimAcc = 0;
 
-                    // ---- sword: swings, spin attack charge ----
-                    // Square is also an ocarina note and does nothing while climbing, swimming, carrying or hanging: no sword feel then
-                    bool canSwing = sword && !aiming && !paused && !act.Busy && !act.HandsBusy;
-                    if (canSwing && pressed(BSquare))
-                    {
-                        squareDown = now;
-                        if (now - lastSwing > 120)
-                        {
-                            // a combo: each hit within 650 ms of the last is the next in the chain, the third is the finisher
-                            comboN = now - lastSwing < 650 ? Math.Min(comboN + 1, 3) : 1;
-                            float cs = comboN == 1 ? 0.8f : comboN == 2 ? 0.95f : 1.2f;
-                            if (cb != null && cb.NearestDistance < 3) cs *= 1.15f;
-                            bool twoHanded = weapon.Contains("Giant") || weapon.Contains("Biggoron");
-                            if (twoHanded)
-                            {   // a two-handed blade: a slow, broad arc, both hands on the hilt, both triggers carry it
-                                hx?.Play(Fx.SwingHeavy, cs, swingDir);
-                                quad.Pulse(now, 5, 5, 45, 160, 0, true, true);
-                            }
-                            else
-                            {   // the arc runs across the front: from one fingertip to the other, the palms follow
-                                float light = weapon.Contains("Kokiri") ? 0.85f : 1f;
-                                int tf = weapon.Contains("Kokiri") ? 110 : 85;
-                                hx?.Play(Fx.Swing, cs * light, swingDir);
-                                int a1 = (int)(3 * cs), a2 = (int)(4.5f * cs);
-                                if (swingDir == 1) { quad.Pulse(now, a1, 0, tf, 50); quad.Pulse(now, 0, a2, tf, 60, 70); }
-                                else { quad.Pulse(now, 0, a1, tf, 50); quad.Pulse(now, a2, 0, tf, 60, 70); }
-                                if (weapon.Contains("Master")) hx?.Play(Fx.BladeRing, cs);
-                            }
-                            swingDir = 3 - swingDir; lastSwing = now;
-                        }
-                    }
-                    if ((buttons & BSquare) != 0 && squareDown >= 0 && canSwing && now - squareDown > 350)
-                        charge = Math.Min(1f, (now - squareDown - 350) / 900f);
-                    if (released(BSquare) || !canSwing)
-                    {
-                        if (charge >= 0.35f && canSwing)
-                        {   // the spin goes once round the controller: L2, R2, right palm, left palm
-                            hx?.Play(Fx.SpinRelease); Flash(140, 200, 255, 300);
-                            quad.Pulse(now, 8, 0, 60, 110); quad.Pulse(now, 0, 8, 60, 110, 120);
-                        }
-                        charge = 0; squareDown = -1;
-                    }
-                    if (hx != null) hx.Charge = charge;
-                    if (charge >= 1 && !fullCharge) { hx?.Play(Fx.Detent); quad.Pulse(now, 3, 3, 250, 25); Flash(140, 200, 255, 120); fullCharge = true; } // the spin is ready
-                    if (charge < 1) fullCharge = false;
-
                     // ---- what Link is doing (action verbs): textures, reactions, trigger and light overrides ----
                     var anims = oot!.Anims(1);
                     if (anims.Count > 0 && anims[0].name != lastAnim) { lastAnim = anims[0].name; Log.Write($"ANIM {lastAnim}", false); }
                     bool stickIdle = ds == null || Math.Abs(ds.LX - 128) < 24 && Math.Abs(ds.LY - 128) < 24;
                     var ao = act.Update(now, s, verbs, world, buttons, prevButtons, paused ? null : hx, quad, armor, anims, stickIdle, scene.Map);
+
+                    // ---- sword: light slashes, combos, spin attack charge & release (animation + verb driven, layout-agnostic) ----
+                    string curAnim = anims.Count > 0 ? anims[0].name : "";
+                    float curAnimFrame = anims.Count > 0 ? anims[0].frame : 0f;
+                    bool canMelee = !paused && !act.Busy && !act.HandsBusy;
+                    bool actionsHandledAtk = ActionsHandledAttacks.Any(act.HasVerb);
+                    bool isSlash = canMelee && !actionsHandledAtk && IsLightSlashAnim(curAnim);
+                    bool slashEntered = isSlash && (curAnim != prevSwordAnim || (curAnimFrame < prevSlashFrame - 2f && prevSlashFrame > 2f));
+                    if (slashEntered && now - lastSwing > 120)
+                    {
+                        comboN = curAnim is "CutS3" or "CutSF" ? 3
+                               : curAnim is "CutS2" ? 2
+                               : now - lastSwing < 650 ? Math.Min(comboN + 1, 3) : 1;
+                        float cs = comboN == 1 ? 0.85f : comboN == 2 ? 1.0f : 1.25f;
+                        if (cb != null && cb.NearestDistance < 3) cs *= 1.15f;
+                        bool twoHanded = weapon.Contains("Giant") || weapon.Contains("Biggoron");
+                        if (twoHanded)
+                        {   // a two-handed blade: a slow, broad arc, both hands on the hilt, both triggers carry it
+                            hx?.Play(Fx.SwingHeavy, cs, swingDir);
+                            quad.Pulse(now, 5, 5, 45, 160, 0, true, true);
+                        }
+                        else
+                        {   // the arc runs across the front: from one fingertip to the other, the palms follow
+                            float light = weapon.Contains("Kokiri") ? 0.9f : 1f;
+                            int tf = weapon.Contains("Kokiri") ? 110 : 85;
+                            hx?.Play(Fx.Swing, cs * light, swingDir);
+                            int a1 = (int)MathF.Round(3.5f * cs), a2 = (int)MathF.Round(4.5f * cs);
+                            if (swingDir == 1) { quad.Pulse(now, a1, 0, tf, 50); quad.Pulse(now, 0, a2, tf, 60, 70); }
+                            else { quad.Pulse(now, 0, a1, tf, 50); quad.Pulse(now, a2, 0, tf, 60, 70); }
+                            if (weapon.Contains("Master")) hx?.Play(Fx.BladeRing, cs);
+                        }
+                        swingDir = 3 - swingDir; lastSwing = now;
+                    }
+                    prevSlashFrame = isSlash ? curAnimFrame : 0f;
+
+                    bool isSpinRelease = canMelee && (IsSpinReleaseAnim(curAnim) || act.HasVerb("SpinAttack") || act.HasVerb("ChargeAttack"));
+                    if (isSpinRelease && !wasSpinRelease && now - lastSpinRelease > 350)
+                    {   // the spin goes once round the controller: L2, R2, right palm, left palm
+                        hx?.Play(Fx.SpinRelease, fullCharge ? 1.15f : 1f);
+                        Flash(140, 200, 255, 300);
+                        quad.Pulse(now, 8, 0, 60, 110); quad.Pulse(now, 0, 8, 60, 110, 120);
+                        lastSpinRelease = now; lastSwing = now;
+                        charge = 0; chargeSince = -1;
+                    }
+                    wasSpinRelease = isSpinRelease;
+
+                    // ChargeWait lasts ~85-120 ms on a light tap; holding past 220 ms (ChargeWait / ChargeMove) ramps spin charge
+                    bool isSpinCharging = canMelee && !aiming && !isSpinRelease && (IsSpinChargeAnim(curAnim) || act.HasVerb("Charge"));
+                    if (isSpinCharging)
+                    {
+                        if (chargeSince < 0) chargeSince = now;
+                        charge = now - chargeSince > 220 ? Math.Clamp((now - chargeSince - 220) / 700f, 0.08f, 1f) : 0f;
+                    }
+                    else { charge = 0; chargeSince = -1; }
+                    prevSwordAnim = curAnim;
+                    if (hx != null) hx.Charge = charge;
+                    if (charge >= 1 && !fullCharge) { hx?.Play(Fx.Detent); quad.Pulse(now, 3, 3, 250, 25); Flash(140, 200, 255, 120); fullCharge = true; } // the spin is ready
+                    if (charge < 1) fullCharge = false;
                     HVoice.Material = Moments.MaterialOf(scene.Map, world.Indoor, ao.Water);
                     if (hx != null) hx.Loops[(int)Loop.Quake] = 0; // raised again below by whatever shakes this frame
                     // story, minigames and places (Masterplan v2)
@@ -375,14 +431,14 @@ static class Daemon
                     // voices in dialogue would buzz; at one heart the world goes a little muffled
                     if (hx != null)
                     {
-                        hx.SoundGain = sound * Tuning.Get("sound.layer") * (act.DuckSound ? 0.3f : 1f) * (critical ? 0.6f : 1f);
+                        hx.SoundGain = BaseSoundGain() * (act.DuckSound ? 0.3f : 1f) * (critical ? 0.6f : 1f);
                         hx.Gain = gain * Tuning.Get("master");
                     }
 
                     // ---- the pause screen: a page you hold ----
-                    if (paused != wasPaused) { hx?.Play(paused ? Fx.MenuOpen : Fx.MenuClose); quad.Pulse(now, 2, 2, 60, 50); }
+                    if (!selective && paused != wasPaused) { hx?.Play(paused ? Fx.MenuOpen : Fx.MenuClose); quad.Pulse(now, 2, 2, 60, 50); }
                     wasPaused = paused;
-                    if (paused && ds != null)
+                    if (!selective && paused && ds != null)
                     {
                         int dir = ds.Dpad < 8 ? ds.Dpad : StickDir(ds.LX, ds.LY);
                         if (dir >= 0 && (dir != prevDir || now >= navRepeat))
@@ -413,12 +469,12 @@ static class Daemon
                     }
                     if (prevArmor.Length > 0 && armor != prevArmor) hx?.Play(Fx.EquipCloth);
                     prevShield = shield; prevBoot = boot; prevArmor = armor; prevWeapon = weapon.Length > 0 ? weapon : prevWeapon;
-                    if (lastSel >= 0 && world.SelectedItem != lastSel && world.SelectedItem >= 0) hx?.Play(Fx.ItemTick);
+                    if (!selective && lastSel >= 0 && world.SelectedItem != lastSel && world.SelectedItem >= 0) hx?.Play(Fx.ItemTick);
                     lastSel = world.SelectedItem;
 
                     // ---- the day turns ----
                     int hour = world.Seconds >= 0 ? world.Seconds / 3600 : -1;
-                    if (lastHour >= 0 && hour >= 0 && hour != lastHour && !world.Indoor)
+                    if (!selective && lastHour >= 0 && hour >= 0 && hour != lastHour && !world.Indoor)
                     {
                         if (hour == 6) { hx?.Play(Fx.Sunrise); Flash(255, 150, 80, 2500); }
                         if (hour == 18) { hx?.Play(Fx.Nightfall); Flash(120, 60, 160, 2500); }
@@ -512,13 +568,13 @@ static class Daemon
                     prevSpeed = s.SpeedH;
 
                     // ---- places ----
-                    if (!paused && scene.Ambient(now) is { } amb) hx?.Play(amb.fx, ambient, 1, amb.pan);
+                    if (!paused && ambient > 0.001f && scene.Ambient(now) is { } amb) hx?.Play(amb.fx, ambient, 1, amb.pan);
 
                     // ---- senses ----
                     // sonar: an enemy close by but not in front of you pings from where it is, faster as it nears
                     // haptic captions (tuning "captions" = 1): every enemy nearby pings, in front too, from further away
                     bool captions = Tuning.Get("captions", 0) > 0.5f;
-                    if (!paused && !act.Busy && cb != null && cb.NearestDistance < (captions ? 14 : 9) && (captions || cb.NearestFront < 0.3f) && now >= nextSonar)
+                    if (!selective && !paused && !act.Busy && cb != null && cb.NearestDistance < (captions ? 14 : 9) && (captions || cb.NearestFront < 0.3f) && now >= nextSonar)
                     {
                         var (palm, pan, tl, tr) = Quad.Place(cb.NearestSide, cb.NearestFront, 0.5f);
                         hx?.Play(Fx.Ping, Math.Max(0.3f, palm), 1, pan);
@@ -534,7 +590,7 @@ static class Daemon
                     if (act.Raining && !world.Indoor && !paused)
                     {
                         if (now >= nextDrop) { bool left = Random.Shared.NextDouble() < 0.5; quad.Pulse(now, left ? 1.5f : 0, left ? 0 : 1.5f, 200, 30); nextDrop = now + Random.Shared.Next(200, 700); }
-                        if (s.SpeedH > 1 && Math.Abs(s.Vy) < 0.5f && !ao.Water)
+                        if (!footsteps && s.SpeedH > 1 && Math.Abs(s.Vy) < 0.5f && !ao.Water)
                         {
                             double before = stepPh; stepPh += s.SpeedH * 0.55 * dtF;
                             if (Math.Floor(stepPh) != Math.Floor(before)) hx?.Play(Fx.Puddle, 1, 1, (long)Math.Floor(stepPh) % 2 == 0 ? -0.6f : 0.6f);
@@ -570,7 +626,7 @@ static class Daemon
                             }
                         }
                         // treasure sense: a glint from where it lies, quicker the nearer you are
-                        if (treasure is { } tr0 && now >= nextSparkle && !act.InEvent)
+                        if (!selective && treasure is { } tr0 && now >= nextSparkle && !act.InEvent)
                         {
                             var (palm, tpan, tl, ttr) = Quad.Place(tr0.Pan, tr0.Front, 0.6f);
                             hx.Play(Fx.Sparkle, Math.Max(0.4f, palm), 1, tpan);
@@ -578,10 +634,18 @@ static class Daemon
                             nextSparkle = now + (long)(350 + 1300 * Math.Clamp(tr0.Distance / 9, 0, 1));
                         }
                         // fire warms you from its side; a waterfall sprays from its side
-                        hx.Loops[(int)Loop.Warmth] = Math.Min(1f, warm);
-                        hx.WarmPan = warm > 0 ? Math.Clamp(warmPan / warm, -1, 1) : 0;
-                        hx.Loops[(int)Loop.Mist] = mist;
-                        hx.MistPan = mistPan;
+                        if (!selective)
+                        {
+                            hx.Loops[(int)Loop.Warmth] = Math.Min(1f, warm);
+                            hx.WarmPan = warm > 0 ? Math.Clamp(warmPan / warm, -1, 1) : 0;
+                            hx.Loops[(int)Loop.Mist] = mist;
+                            hx.MistPan = mistPan;
+                        }
+                        else
+                        {
+                            hx.Loops[(int)Loop.Warmth] = 0;
+                            hx.Loops[(int)Loop.Mist] = 0;
+                        }
                         // something heavy rolling at you: a rumble that swells from its side, and the fingers shake as it passes
                         if (danger is { } dg)
                         {
@@ -608,8 +672,93 @@ static class Daemon
                             quad.Pulse(now, leftFoot ? 3 : 1, leftFoot ? 1 : 3, 35, 70);
                         }
                     }
-                    // dashing: the air rushes past the hands
-                    if (hx != null) hx.Loops[(int)Loop.Wind] = Math.Max(hx.Loops[(int)Loop.Wind], grounded && walk > 5.5f && !paused ? Math.Min(0.45f, (walk - 5.5f) / 4f + 0.2f) : 0);
+                    // normal footsteps (--selective / --footsteps): 1:1 synced to Link's AS locomotion cycle (cmd+0x1F4,
+                    // 2 steps per [0..1) stride across flat ground, slopes and stairs), with calibrated nonlinear fallback.
+                    bool stepGrounded = Math.Abs(s.Vy) < 3.5f && !ao.Water && !riding && !onHorse;
+                    bool puddleStep = act.Raining && !world.Indoor && s.SpeedH > 1;
+                    string anim0 = anims.Count > 0 ? anims[0].name : "";
+                    float animPhase = oot.LastAnimPhase;
+                    bool isMoveAnim = anim0 is "Move" or "LockOnMove";
+                    bool hardNoStep = !footsteps || iron || hover || !stepGrounded || paused
+                        || act.Carried || act.HandsBusy || act.Busy || act.Slippery || act.Sinking
+                        || NoStepVerbs.Any(act.HasVerb);
+                    if (hardNoStep)
+                    {
+                        prevAnimPhase = float.NaN; prevStepAnim = "";
+                        walkStepPh = Math.Floor(walkStepPh) + 0.35;
+                    }
+                    else if (walk > 0.35f)
+                    {
+                        float stepRate = Math.Clamp(Tuning.Get("step.rate", 1.0f), 0.25f, 2.5f);
+                        bool fireStep = false;
+                        int? forcedFoot = null;
+                        bool usedAnimSync = false;
+
+                        if (isMoveAnim && !float.IsNaN(animPhase))
+                        {
+                            if (float.IsNaN(prevAnimPhase) || anim0 != prevStepAnim)
+                            {
+                                prevAnimPhase = animPhase; prevStepAnim = anim0; lastPhaseMoveAt = now;
+                                walkStepPh = animPhase * 2.0;
+                                usedAnimSync = true;
+                            }
+                            else
+                            {
+                                float d = animPhase - prevAnimPhase;
+                                if (d < -0.5f) d += 1f; // normalized stride cycle wrap 1.0 -> 0.0
+                                if (d > 0.0005f && d < 0.45f)
+                                {
+                                    lastPhaseMoveAt = now;
+                                    usedAnimSync = true;
+                                    if (MathF.Abs(stepRate - 1f) < 0.01f)
+                                    {
+                                        if (prevAnimPhase < 0.5f && animPhase >= 0.5f) { fireStep = true; forcedFoot = 1; }
+                                        else if (prevAnimPhase > 0.5f && animPhase < 0.5f) { fireStep = true; forcedFoot = 0; }
+                                    }
+                                    else
+                                    {
+                                        double before = walkStepPh;
+                                        walkStepPh += d * 2.0 * stepRate;
+                                        if (Math.Floor(walkStepPh) != Math.Floor(before)) fireStep = true;
+                                    }
+                                }
+                                else if (now - lastPhaseMoveAt <= 300)
+                                {
+                                    usedAnimSync = true; // duplicate frame between 60 Hz game ticks
+                                }
+                                prevAnimPhase = animPhase;
+                            }
+                        }
+                        else
+                        {
+                            prevAnimPhase = float.NaN; prevStepAnim = "";
+                        }
+
+                        if (!usedAnimSync && walk > 0.6f && WalkVerbs.Any(act.HasVerb) && !IsNonStepAnim(anim0))
+                        {
+                            double rate = (child ? 1.25 + walk * 0.78 : 0.95 + walk * 0.62) * stepRate;
+                            double before = walkStepPh;
+                            walkStepPh += rate * dtF;
+                            if (Math.Floor(walkStepPh) != Math.Floor(before)) fireStep = true;
+                        }
+
+                        if (fireStep && now - lastStepFiredAt >= 110)
+                        {
+                            stepFoot = forcedFoot ?? (1 - stepFoot);
+                            float pan = stepFoot == 0 ? -0.5f : 0.5f;
+                            float st = Math.Clamp(0.55f + walk * 0.075f, 0.55f, 1.0f);
+                            hx?.Play(puddleStep ? Fx.Puddle : Fx.Step, puddleStep ? 1f : st, 1, pan);
+                            lastStepFiredAt = now;
+                        }
+                        lastStepActiveAt = now;
+                    }
+                    else if (now - lastStepActiveAt > 150)
+                    {
+                        prevAnimPhase = float.NaN; prevStepAnim = "";
+                        walkStepPh = Math.Floor(walkStepPh) + 0.35;
+                    }
+                    // dashing: the air rushes past the hands (suppressed in selective mode; real falling/gusts/hookshot stay active in Actions)
+                    if (!selective && hx != null) hx.Loops[(int)Loop.Wind] = Math.Max(hx.Loops[(int)Loop.Wind], grounded && walk > 5.5f && !paused ? Math.Min(0.45f, (walk - 5.5f) / 4f + 0.2f) : 0);
                     // ---- scripted moments: songs, warps, boss intros, sages ... (by the event's name) ----
                     if (now >= nextEvent)
                     {
@@ -707,20 +856,28 @@ static class Daemon
                     bool low = s.Life > 0 && s.Life * 4 <= s.LifeMax;
                     if (paused && hx != null) Array.Clear(hx.Loops);
                     if (now < deadUntil) { r = Off; l = Off; }
-                    else if (paused) { r = l = Effects.Weapon(3, 5, 3); (r, l) = quad.Apply(now, r, l); } // menu: light button detents, ticks on top
+                    else if (paused)
+                    {
+                        if (selective) { r = l = Off; }
+                        else { r = l = Effects.Weapon(3, 5, 3); (r, l) = quad.Apply(now, r, l); } // menu: light button detents, ticks on top
+                    }
                     else
                     {
-                        // firm by default: a short, hard click point on R2, the full weight of the shield on L2
+                        // firm by default in classic mode; relaxed while peacefully exploring in selective mode
                         if (aiming && ammo > 0) r = child ? Effects.Bow(0, 6, Math.Clamp(7 + heavy, 1, 8), 8) : Effects.Bow(0, 7, 8, 8);
                         // empty quiver / no seeds: after the dry click R2 jams (Deathloop style). Only after a dry pull, because
                         // the same aiming view is used by the hookshot and boomerang, which need no arrows.
                         else if (aiming && dryClicked) r = Effects.Feedback(2, 8);
                         else if (aiming) r = Effects.Feedback(1, 2);
-                        else r = Effects.Weapon(2, 4, Math.Clamp(8 + heavy, 1, 8));
+                        else r = selective ? Off : Effects.Weapon(2, 4, Math.Clamp(8 + heavy, 1, 8));
 
-                        l = shield.Contains("Mirror") || shield.Contains("Hylian") ? Effects.Feedback(0, Math.Clamp(8 + heavy, 1, 8))
-                          : shield.Contains("Deku") ? Effects.Slope(0, 9, Math.Clamp(6 + heavy, 1, 8), 8)
-                          : Effects.Feedback(1, Math.Clamp(5 + heavy, 1, 8));
+                        bool shieldEngaged = !selective || act.HasVerb("LockOnWait") || act.HasVerb("LockOnMove")
+                                          || enemyNear || now < braceUntil || (ds != null && ds.L2 > 24);
+                        if (shieldEngaged)
+                            l = shield.Contains("Mirror") || shield.Contains("Hylian") ? Effects.Feedback(0, Math.Clamp(8 + heavy, 1, 8))
+                              : shield.Contains("Deku") ? Effects.Slope(0, 9, Math.Clamp(6 + heavy, 1, 8), 8)
+                              : Effects.Feedback(1, Math.Clamp(5 + heavy, 1, 8));
+                        else l = Off;
 
                         if (ao.R != null) r = ao.R;
                         if (ao.L != null) l = ao.L;
@@ -863,9 +1020,11 @@ static class Daemon
                 }
                 else
                 {
-                    lastLife = lastAmmo = lastRupee = lastMp = lastMaxLife = -1; aimSince = -1; minVy = 0; charge = 0;
+                    lastLife = lastAmmo = lastRupee = lastMp = lastMaxLife = -1; aimSince = -1; minVy = 0; charge = 0; chargeSince = -1; fullCharge = false;
+                    prevSwordAnim = ""; prevSlashFrame = 0; wasSpinRelease = false; walkStepPh = 0.35;
+                    prevAnimPhase = float.NaN; prevStepAnim = ""; lastPhaseMoveAt = 0; lastStepActiveAt = 0; lastStepFiredAt = 0;
                     lastNuts = lastBombs = lastChus = lastSticks = -1; fuseUntil = 0;
-                    if (hx != null) { hx.Aiming = false; hx.Charge = 0; Array.Clear(hx.Loops); hx.Muffle = false; }
+                    if (hx != null) { hx.SoundGain = BaseSoundGain(); hx.Gain = gain * Tuning.Get("master"); hx.Aiming = false; hx.Charge = 0; Array.Clear(hx.Loops); hx.Muffle = false; }
                     if (loading && lightsOn && ds != null) lights = new DualSense.Lights(0, 0, 0, 0, 0); // dark while the map loads
                 }
                 prevButtons = buttons;

@@ -7,9 +7,26 @@ namespace PulseOfTime;
 /// running when the file changes, so strengths can be tuned live without a restart.
 static class Tuning
 {
-    static readonly string FilePath = Path.Combine(AppContext.BaseDirectory, "tuning.json");
+    static string _fileName = "tuning.json";
+    static string _filePath = Path.Combine(AppContext.BaseDirectory, _fileName);
+    static Dictionary<string, float>? _profileOverrides;
     static Dictionary<string, float> _v = new();
     static DateTime _stamp; static long _nextCheck;
+
+    public static string FileName => _fileName;
+    public static string CurrentPath => _filePath;
+
+    /// Switches the active tuning profile file (e.g. "tuning-selective.json") with optional default overrides.
+    public static void SetProfile(string fileName, Dictionary<string, float>? overrides = null)
+    {
+        _fileName = fileName;
+        _filePath = Path.Combine(AppContext.BaseDirectory, fileName);
+        _profileOverrides = overrides;
+        _v = new();
+        _stamp = default;
+        _nextCheck = 0;
+        Refresh();
+    }
 
     // calibrated by hand: punchy where an action is quick and small (ticks, grips, swings), calmer where an
     // effect is long or heavy anyway (jump, flips, falls); a factor above 1 drives the soft clipper harder
@@ -31,19 +48,23 @@ static class Tuning
         ["fx.TextTick"] = 1.9f, ["fx.Sunrise"] = 1.25f, ["fx.Nightfall"] = 1.25f, ["fx.Ping"] = 1.45f, ["fx.Puddle"] = 1.45f,
         ["fx.HeatPulse"] = 1.2f, ["fx.AirGasp"] = 1.35f, ["fx.Telegraph"] = 1.25f, ["fx.Alert"] = 1.6f, ["fx.Appear"] = 1.15f,
         ["fx.Stun"] = 1.45f, ["fx.Blocked"] = 1.35f, ["fx.NutFlash"] = 1.15f, ["fx.StickSnap"] = 1.6f, ["fx.ChuRoll"] = 1.25f,
-        ["fx.Splash"] = 1.15f, ["fx.Footstep"] = 1.3f,
+        ["fx.Splash"] = 1.15f, ["fx.Step"] = 1.0f, ["fx.Footstep"] = 1.3f,
         ["loop.Swim"] = 1.15f, ["loop.Underwater"] = 1.0f, ["loop.Rain"] = 1.45f, ["loop.FallWind"] = 0.75f, ["loop.Burn"] = 1.0f,
         ["loop.Shock"] = 0.9f, ["loop.Frozen"] = 1.2f, ["loop.Squeeze"] = 1.1f, ["loop.Strain"] = 1.5f, ["loop.Grind"] = 1.1f,
         ["loop.Quake"] = 1.2f, ["loop.Motor"] = 1.1f, ["loop.Warmth"] = 1.2f, ["loop.Danger"] = 1.2f, ["loop.Mist"] = 1.3f, ["loop.Sink"] = 1.2f,
         ["fx.Sparkle"] = 1.4f, ["fx.Finisher"] = 1.2f, ["fx.BladeRing"] = 1.3f, ["fx.SwingHeavy"] = 1.3f, ["fx.Arrive"] = 1.2f, ["fx.Unlock"] = 1.4f, ["fx.ProfileTick"] = 1.8f,
         ["loop.Slide"] = 1.1f, ["loop.Wind"] = 1.0f, ["loop.Hooves"] = 1.35f, ["loop.Note"] = 1.3f, ["loop.Crawl"] = 1.45f, ["loop.Fuse"] = 1.25f,
-        ["bow.creak"] = 1.25f, ["spin.charge"] = 1.0f, ["triggers.tremor"] = 1.15f, ["triggers.L2"] = 0.75f, ["triggers.R2"] = 1.0f, ["sound.layer"] = 1.0f, ["master"] = 1.0f,
+        ["bow.creak"] = 1.25f, ["spin.charge"] = 1.0f, ["step.rate"] = 1.0f, ["triggers.tremor"] = 1.15f, ["triggers.L2"] = 0.75f, ["triggers.R2"] = 1.0f, ["sound.layer"] = 1.0f, ["master"] = 1.0f,
     };
+
+    static float DefaultOf(string key, float def = 1f)
+        => _profileOverrides != null && _profileOverrides.TryGetValue(key, out var o) ? o
+         : Defaults.TryGetValue(key, out var d) ? d : def;
 
     public static float Get(string key, float def = 1f)
     {
         Refresh();
-        return _v.TryGetValue(key, out var v) ? v : Defaults.TryGetValue(key, out var d) ? d : def;
+        return _v.TryGetValue(key, out var v) ? v : DefaultOf(key, def);
     }
     /// Changes one value and writes the file (keeps every other key as it is).
     public static void Set(string key, float value)
@@ -51,10 +72,10 @@ static class Tuning
         Refresh();
         try
         {
-            var all = File.Exists(FilePath) ? JsonSerializer.Deserialize<SortedDictionary<string, float>>(File.ReadAllText(FilePath)) ?? new() : new();
+            var all = File.Exists(_filePath) ? JsonSerializer.Deserialize<SortedDictionary<string, float>>(File.ReadAllText(_filePath)) ?? new() : new();
             all[key] = value; _v = new Dictionary<string, float>(_v) { [key] = value }; // copy-on-write: the audio thread reads _v at the same time
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(all, new JsonSerializerOptions { WriteIndented = true }));
-            _stamp = File.GetLastWriteTimeUtc(FilePath);
+            File.WriteAllText(_filePath, JsonSerializer.Serialize(all, new JsonSerializerOptions { WriteIndented = true }));
+            _stamp = File.GetLastWriteTimeUtc(_filePath);
         }
         catch { _v = new Dictionary<string, float>(_v) { [key] = value }; }
     }
@@ -71,17 +92,35 @@ static class Tuning
         _nextCheck = now + 2000;
         try
         {
-            if (!File.Exists(FilePath))
+            if (!File.Exists(_filePath))
             {
                 var all = new SortedDictionary<string, float>(Defaults);
+                if (_profileOverrides != null)
+                    foreach (var (k, v) in _profileOverrides) all[k] = v;
                 foreach (Fx f in Enum.GetValues<Fx>()) all.TryAdd("fx." + f, 1f);
                 foreach (Loop l in Enum.GetValues<Loop>()) if (l != Loop.Count) all.TryAdd("loop." + l, 1f);
-                File.WriteAllText(FilePath, JsonSerializer.Serialize(all, new JsonSerializerOptions { WriteIndented = true }));
+                File.WriteAllText(_filePath, JsonSerializer.Serialize(all, new JsonSerializerOptions { WriteIndented = true }));
             }
-            var stamp = File.GetLastWriteTimeUtc(FilePath);
+            var stamp = File.GetLastWriteTimeUtc(_filePath);
             if (stamp == _stamp) return;
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, float>>(File.ReadAllText(_filePath)) ?? new();
+            bool added = false;
+            foreach (var (k, v) in Defaults)
+                if (!loaded.ContainsKey(k)) { loaded[k] = _profileOverrides != null && _profileOverrides.TryGetValue(k, out var ov) ? ov : v; added = true; }
+            if (_profileOverrides != null)
+                foreach (var (k, v) in _profileOverrides)
+                    if (!loaded.ContainsKey(k)) { loaded[k] = v; added = true; }
+            foreach (Fx f in Enum.GetValues<Fx>())
+                if (!loaded.ContainsKey("fx." + f)) { loaded["fx." + f] = 1f; added = true; }
+            foreach (Loop l in Enum.GetValues<Loop>())
+                if (l != Loop.Count && !loaded.ContainsKey("loop." + l)) { loaded["loop." + l] = 1f; added = true; }
+            if (added)
+            {
+                File.WriteAllText(_filePath, JsonSerializer.Serialize(new SortedDictionary<string, float>(loaded), new JsonSerializerOptions { WriteIndented = true }));
+                stamp = File.GetLastWriteTimeUtc(_filePath);
+            }
             _stamp = stamp;
-            _v = JsonSerializer.Deserialize<Dictionary<string, float>>(File.ReadAllText(FilePath)) ?? new();
+            _v = loaded;
         }
         catch { /* a half-written file while editing: keep the last good values */ }
     }
